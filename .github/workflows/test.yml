@@ -6,67 +6,89 @@ on:
   schedule:
     - cron: '0 3 * * *'
 
-env:
-  SWOOLE_VERSION: 'master'
-  SWOW_VERSION: 'develop'
-
 jobs:
   ci:
-    name: Test PHP ${{ matrix.php-version }} on ${{ matrix.engine }}
-    runs-on: "${{ matrix.os }}"
+    name: Test PHP ${{ matrix.php.version }} on ${{ matrix.engine }}
+    runs-on: ubuntu-latest
     strategy:
-      matrix:
-        os: [ ubuntu-latest ]
-        php-version: [ '8.1', '8.2', '8.3' ]
-        engine: [ 'none', 'swoole', 'swow' ]
+      fail-fast: false
       max-parallel: 5
+      matrix:
+        # Swoole 6.1 requires PHP 8.1, and 6.3 requires PHP 8.2.
+        # Swow 2.2 targets PHP 8.2–8.5 in its upstream CI.
+        php:
+          - { version: '8.0', swoole: '5.1.8', swow: '1.6.2' }
+          - { version: '8.1', swoole: '6.1.14', swow: '1.6.2' }
+          - { version: '8.2', swoole: '6.3.2', swow: '2.2.0' }
+          - { version: '8.3', swoole: '6.3.2', swow: '2.2.0' }
+          - { version: '8.4', swoole: '6.3.2', swow: '2.2.0' }
+          - { version: '8.5', swoole: '6.3.2', swow: '2.2.0' }
+        engine: [ 'none', 'swoole', 'swow' ]
+    env:
+      ENGINE: ${{ matrix.engine }}
+      ENGINE_VERSION: ${{ matrix.php[matrix.engine] }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@v6
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
         with:
-          php-version: ${{ matrix.php-version }}
+          php-version: ${{ matrix.php.version }}
           tools: phpize
           ini-values: opcache.enable_cli=0
           coverage: none
-      - name: Setup Swoole
-        if: ${{ matrix.engine == 'swoole' }}
-        run: |
-          cd /tmp
-          sudo apt-get update
-          sudo apt-get install libcurl4-openssl-dev
-          wget https://github.com/swoole/swoole-src/archive/${SWOOLE_VERSION}.tar.gz -O swoole.tar.gz
-          mkdir -p swoole
-          tar -xf swoole.tar.gz -C swoole --strip-components=1
-          rm swoole.tar.gz
-          cd swoole
-          phpize
-          ./configure --enable-openssl --enable-swoole-curl --enable-swoole-json
-          make -j$(nproc)
-          sudo make install
-          sudo sh -c "echo extension=swoole > /etc/php/${{ matrix.php-version }}/cli/conf.d/swoole.ini"
-          php --ri swoole
-      - name: Setup Swow
-        if: ${{ matrix.engine == 'swow' }}
-        run: |
-          cd /tmp
-          wget https://github.com/swow/swow/archive/"${SWOW_VERSION}".tar.gz -O swow.tar.gz
-          mkdir -p swow
-          tar -xf swow.tar.gz -C swow --strip-components=1
-          rm swow.tar.gz
-          cd swow/ext || exit
-
-          phpize
-          ./configure --enable-swow-ssl --enable-swow-curl
-          make -j "$(nproc)"
-          sudo make install
-          sudo sh -c "echo extension=swow > /etc/php/${{ matrix.php-version }}/cli/conf.d/swow.ini"
-          php --ri swow
       - name: Setup Packages
         run: composer update -o --no-scripts
+      - name: Build ${{ matrix.engine }} ${{ matrix.php[matrix.engine] }}
+        if: matrix.engine != 'none'
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev libssl-dev libpcre2-dev
+          if [[ "$ENGINE" == swoole ]]; then
+            repo=swoole/swoole-src
+            src=swoole
+            options=(--enable-swoole-curl)
+            # Swoole 6.3 enables OpenSSL automatically.
+            if [[ "$ENGINE_VERSION" == 5.* || "$ENGINE_VERSION" == 6.1.* ]]; then
+              options+=(--enable-openssl)
+            fi
+          else
+            repo=swow/swow
+            src=swow/ext
+            options=(--enable-swow-ssl --enable-swow-curl)
+          fi
+
+          curl -fsSL --retry 3 "https://codeload.github.com/$repo/tar.gz/refs/tags/v$ENGINE_VERSION" -o "$ENGINE.tar.gz"
+          mkdir "$ENGINE"
+          tar -xzf "$ENGINE.tar.gz" -C "$ENGINE" --strip-components=1
+          cd "$src"
+          phpize
+          ./configure "${options[@]}"
+          make -j"$(nproc)"
+          sudo make install
+          echo "extension=$ENGINE" | sudo tee "/etc/php/${{ matrix.php.version }}/cli/conf.d/$ENGINE.ini"
+          php --ri "$ENGINE"
+      - name: Verify engine and load contracts
+        run: |
+          php <<'PHP'
+          <?php
+          foreach (['swoole', 'swow'] as $extension) {
+              $expected = getenv('ENGINE') === $extension ? getenv('ENGINE_VERSION') : false;
+              if (phpversion($extension) !== $expected) {
+                  throw new RuntimeException("Unexpected $extension version or load state");
+              }
+          }
+
+          require 'vendor/autoload.php';
+          foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator('src')) as $file) {
+              if ($file->getExtension() === 'php') {
+                  require_once $file->getPathname();
+              }
+          }
+          PHP
       - name: Run Test Cases
         run: |
-          PHP_CS_FIXER_IGNORE_ENV=1 vendor/bin/php-cs-fixer fix --dry-run
+          vendor/bin/php-cs-fixer fix --dry-run
           composer analyse
           composer test
